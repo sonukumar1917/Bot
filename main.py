@@ -1,3 +1,6 @@
+import zipfile
+import shutil
+import tempfile
 import time
 import telebot
 import sqlite3
@@ -86,13 +89,13 @@ PROXY_DATA = load_proxies()
 # ==================== DYNAMIC API STORAGE ====================
 DEFAULT_APIS = {
     "mobile": [
-        {"name": "MobileAPI1", "url": "https://ownerjii-api-ayno.vercel.app/api/info?number={number}", "working": True, "proxy": None},
+        {"name": "MobileAPI1", "url": "https://number-info-api-2kx5.onrender.com/api/govt-data?number={number}", "working": True, "proxy": None},
     ],
     "aadhaar": [
         {"name": "AadhaarAPI1", "url": "https://devil.elementfx.com/api.php?key=DANGER&type=aadhaar_info&term={number}", "working": True, "proxy": None},
     ],
     "family": [
-        {"name": "FamilyAPI1", "url": "https://atof.onrender.com/full-search?aadhaar={number}", "working": True, "proxy": None},
+        {"name": "FamilyAPI1", "url": "https://darkapi.kylohost.com/family.php?number={number}", "working": True, "proxy": None},
     ],
     "telegram": [
         {"name": "TelegramAPI1", "url": "https://abhigyan-codes-tg-to-number-api.onrender.com/@abhigyan_codes/userid={number}", "working": True, "proxy": None},
@@ -668,6 +671,9 @@ def start(msg):
 ║  /removereplace - Remove a rule                              ║
 ║  /listreplace - List all rules                               ║
 ║  /clearreplace - Clear all rules                             ║
+║  💾 BACKUP & RESTORE (ADMIN):                                ║
+║  /backup - Full backup file download                          ║
+║  /restore - Reply to backup file to restore                   ║
 ║                                                              ║
 ║  📡 API ENDPOINT:                                            ║
 ║  {MY_URL}/api?key=KEY&number=NUMBER&type=TYPE                ║
@@ -831,7 +837,156 @@ def tg_search(msg):
             bot.reply_to(msg, f"❌ No telegram data found for {number}\n\n📊 Remaining: {key_info['remaining']}/{key_info['limit']}")
     except Exception as e:
         bot.reply_to(msg, f"❌ Error: {str(e)}")
+# ==================== BACKUP & RESTORE ====================
+@bot.message_handler(commands=['backup'])
+def backup_data(msg):
+    if not is_admin(msg.from_user.id):
+        bot.reply_to(msg, "❌ Unauthorized"); return
+    
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    backup_path = os.path.join(tempfile.gettempdir(), f"backup_{timestamp}.zip")
+    db_copy = os.path.join(tempfile.gettempdir(), f"db_{timestamp}.db")
+    
+    try:
+        bot.reply_to(msg, "📦 Creating backup...")
+        
+        # Safe DB backup (using sqlite backup API - prevents corruption)
+        if os.path.exists("api_system.db"):
+            src = sqlite3.connect("api_system.db")
+            dst = sqlite3.connect(db_copy)
+            src.backup(dst)
+            src.close()
+            dst.close()
+        
+        # Create zip
+        with zipfile.ZipFile(backup_path, 'w', zipfile.ZIP_DEFLATED) as zf:
+            if os.path.exists(db_copy):
+                zf.write(db_copy, "api_system.db")
+            for f in ["apis_config.json", "replace_rules.json", "proxies.json"]:
+                if os.path.exists(f):
+                    zf.write(f, f)
+        
+        size = os.path.getsize(backup_path)
+        
+        # Get stats
+        conn = sqlite3.connect("api_system.db")
+        cur = conn.cursor()
+        cur.execute("SELECT COUNT(*) FROM users")
+        users_count = cur.fetchone()[0]
+        cur.execute("SELECT COUNT(*) FROM logs")
+        logs_count = cur.fetchone()[0]
+        conn.close()
+        
+        caption = (
+            f"✅ BACKUP CREATED\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"📅 Time: {timestamp}\n"
+            f"📦 Size: {size/1024:.1f} KB\n"
+            f"👥 Users: {users_count}\n"
+            f"📜 Logs: {logs_count}\n"
+            f"📡 API Types: {len(REAL_APIS)}\n"
+            f"🔄 Replace Rules: {len(REPLACE_RULES)}\n"
+            f"🌐 Proxies: {len(PROXY_DATA['list'])}\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"📌 RESTORE KARNE KE LIYE:\n"
+            f"1. Backup .zip file ko save karo\n"
+            f"2. Us file pe REPLY karke /restore bhejo"
+        )
+        
+        with open(backup_path, 'rb') as f:
+            bot.send_document(msg.chat.id, f, caption=caption)
+        
+        # Cleanup
+        os.remove(backup_path)
+        if os.path.exists(db_copy):
+            os.remove(db_copy)
+    except Exception as e:
+        bot.reply_to(msg, f"❌ Backup failed: {str(e)}")
 
+@bot.message_handler(commands=['restore'])
+def restore_data(msg):
+    if not is_admin(msg.from_user.id):
+        bot.reply_to(msg, "❌ Unauthorized"); return
+    
+    if not msg.reply_to_message or not msg.reply_to_message.document:
+        bot.reply_to(msg, """❌ RESTORE USAGE:
+
+1️⃣ Pehle bot se backup .zip file le lo (/backup)
+2️⃣ Backup .zip file ko bot ko forward karo
+3️⃣ Us file pe **REPLY** karke /restore bhejo
+
+⚠️ Warning: Restore current data ko replace kar dega!""")
+        return
+    
+    doc = msg.reply_to_message.document
+    if not doc.file_name.endswith('.zip'):
+        bot.reply_to(msg, "❌ Sirf .zip backup files supported hain")
+        return
+    
+    try:
+        status_msg = bot.reply_to(msg, "⏳ Downloading backup file...")
+        
+        # Download file
+        file_info = bot.get_file(doc.file_id)
+        downloaded = bot.download_file(file_info.file_path)
+        
+        backup_path = os.path.join(tempfile.gettempdir(), f"restore_{int(time.time())}.zip")
+        with open(backup_path, 'wb') as f:
+            f.write(downloaded)
+        
+        # Extract
+        extract_dir = tempfile.mkdtemp()
+        with zipfile.ZipFile(backup_path, 'r') as zf:
+            zf.extractall(extract_dir)
+        
+        # Verify valid files
+        valid_files = ["api_system.db", "apis_config.json", "replace_rules.json", "proxies.json"]
+        found = [f for f in valid_files if os.path.exists(os.path.join(extract_dir, f))]
+        
+        if not found:
+            bot.edit_message_text(
+                "❌ Invalid backup - koi valid file nahi mili",
+                msg.chat.id, status_msg.message_id
+            )
+            return
+        
+        bot.edit_message_text(
+            f"⏳ Restoring {len(found)} file(s)...",
+            msg.chat.id, status_msg.message_id
+        )
+        
+        # Replace files
+        for f in found:
+            shutil.copy2(os.path.join(extract_dir, f), f)
+        
+        # Reload in-memory data
+        global REAL_APIS, REPLACE_RULES, PROXY_DATA
+        REAL_APIS = load_apis()
+        REPLACE_RULES = load_replace_rules()
+        PROXY_DATA = load_proxies()
+        
+        # Ensure DB valid
+        init_db()
+        
+        # Cleanup
+        os.remove(backup_path)
+        shutil.rmtree(extract_dir, ignore_errors=True)
+        
+        bot.edit_message_text(
+            f"✅ RESTORE SUCCESSFUL!\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"📦 Files restored:\n" +
+            "\n".join(f" • {f}" for f in found) +
+            f"\n━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"🔄 In-memory data reloaded\n"
+            f"📡 API Types: {len(REAL_APIS)}\n"
+            f"🔄 Replace Rules: {len(REPLACE_RULES)}\n"
+            f"🌐 Proxies: {len(PROXY_DATA['list'])}",
+            msg.chat.id, status_msg.message_id
+        )
+        print(f"✅ Restore done from {doc.file_name}")
+    except Exception as e:
+        bot.reply_to(msg, f"❌ Restore failed: {str(e)}")
 # ==================== GENERIC/CUSTOM TYPE SEARCH ====================
 @bot.message_handler(func=lambda m: m.text and m.text.startswith('/') and
                      m.text.split()[0][1:].lower() not in [
@@ -839,7 +994,8 @@ def tg_search(msg):
                          'block','unblock','delete','extend','stats','logs','admin','types',
                          'addapi','removeapi','toggleapi','editapi','listapis','reloadapis',
                          'addproxy','listproxy','toggleproxy','clearproxy',
-                         'addreplace','removereplace','listreplace','clearreplace'
+                         'addreplace','removereplace','listreplace','clearreplace',
+                         'backup','restore'    # <-- YE ADD KARO
                      ])
 def custom_type_search(msg):
     """Handle any custom type registered via /addapi"""
@@ -1076,6 +1232,10 @@ def admin_panel(msg):
 
 🔄 REPLACE RULES (ADMIN):
 /addreplace /removereplace /listreplace /clearreplace
+
+💾 BACKUP & RESTORE (ADMIN):
+/backup - Create full backup
+/restore - Reply to backup file to restore
 """
     bot.reply_to(msg, text)
 
